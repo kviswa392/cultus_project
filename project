@@ -1,0 +1,440 @@
+
+
+import os
+import math
+import random
+from copy import deepcopy
+from typing import Tuple
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from tqdm import trange
+
+import torch
+import torch.nn as nn
+from torch.utils.data import Dataset, DataLoader
+
+from sklearn.metrics import mean_squared_error, mean_absolute_error
+import statsmodels.api as sm
+
+SEED = 42
+np.random.seed(SEED)
+random.seed(SEED)
+torch.manual_seed(SEED)
+
+INPUT_SIZE = 60       
+HORIZON = 14          
+BATCH_SIZE = 64
+EPOCHS = 80
+LR = 1e-3
+PATIENCE = 8          
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+OUTPUT_DIR = "outputs"
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+
+def generate_multivariate_series(T=1200):
+    """
+    Generate 3 interacting signals:
+    - s1: trend + yearly-like seasonal (sum of harmonics) + noise
+    - s2: scaled trend + weekly-like seasonal + smaller noise
+    - s3: autoregressive / interaction + noise
+    - exog: binary events that influence s1 and s3
+    Returns: np.ndarray shape (T, 3), exog shape (T,1)
+    """
+    t = np.arange(T)
+    
+    trend = 0.01 * t + 0.002 * ((t > 400) * (t - 400)) - 0.003 * ((t > 900) * (t - 900))
+
+    seasonal1 = 8 * np.sin(2 * np.pi * t / 50) + 2 * np.sin(2 * np.pi * t / 25)
+    seasonal2 = 4 * np.sin(2 * np.pi * t / 7) + 1.5 * np.sin(2 * np.pi * t / 3.5)
+    noise1 = np.random.normal(0, 1.5, T)
+    noise2 = np.random.normal(0, 1.0, T)
+    noise3 = np.random.normal(0, 0.8, T)
+
+    exog = np.zeros(T)
+    event_times = np.random.choice(np.arange(100, T-50), size=8, replace=False)
+    for et in event_times:
+        exog[et:et+7] = 1.0  
+
+    s1 = trend + seasonal1 + 1.5 * exog + noise1
+    s2 = 0.6 * trend + seasonal2 + 0.8 * np.roll(exog, 3) + noise2
+    
+    s3 = 0.4 * np.roll(s1, 1) + 0.2 * np.roll(s2, 2)
+    for i in range(2, T):
+        s3[i] += 0.6 * s3[i-1] - 0.2 * s3[i-2]
+    s3 += noise3
+
+    data = np.stack([s1, s2, s3], axis=1).astype(np.float32)
+    exog = exog.reshape(-1, 1).astype(np.float32)
+    return data, exog
+
+
+class TimeSeriesDataset(Dataset):
+    def __init__(self, series: np.ndarray, exog: np.ndarray, lookback: int, horizon: int):
+        
+        self.series = series
+        self.exog = exog
+        self.lookback = lookback
+        self.horizon = horizon
+        self.indices = list(range(0, len(series) - lookback - horizon + 1))
+
+    def __len__(self):
+        return len(self.indices)
+
+    def __getitem__(self, idx):
+        i = self.indices[idx]
+        x = self.series[i:i+self.lookback]          
+        x_exog = self.exog[i:i+self.lookback]       
+        y = self.series[i+self.lookback:i+self.lookback+self.horizon]  
+        y_exog = self.exog[i+self.lookback:i+self.lookback+self.horizon]
+        
+        return (
+            torch.tensor(x).float(),        
+            torch.tensor(x_exog).float(),    
+            torch.tensor(y).float(),         
+            torch.tensor(y_exog).float()     
+        )
+
+def get_loaders(series, exog, lookback, horizon, batch_size):
+    dataset = TimeSeriesDataset(series, exog, lookback, horizon)
+    n = len(dataset)
+    train_n = int(n * 0.7)
+    val_n = int(n * 0.85)
+    indices = list(range(n))
+   
+    train_indices = indices[:train_n]
+    val_indices = indices[train_n:val_n]
+    test_indices = indices[val_n:]
+
+    from torch.utils.data import Subset
+    train_ds = Subset(dataset, train_indices)
+    val_ds = Subset(dataset, val_indices)
+    test_ds = Subset(dataset, test_indices)
+
+    train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, drop_last=True)
+    val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False)
+    test_loader = DataLoader(test_ds, batch_size=batch_size, shuffle=False)
+    return train_loader, val_loader, test_loader
+
+
+class TrendBlock(nn.Module):
+    """
+    Predict polynomial coefficients (degree d). Forecast = basis_poly @ theta
+    """
+    def __init__(self, input_dim, hidden_dim, horizon, degree=3):
+        super().__init__()
+        self.horizon = horizon
+        self.degree = degree
+        self.fc = nn.Sequential(
+            nn.Linear(input_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.ReLU()
+        )
+        self.theta = nn.Linear(hidden_dim, degree)  
+
+    def forward(self, x_flat):
+       
+        h = self.fc(x_flat)
+        theta = self.theta(h) 
+        
+        t = torch.linspace(0, 1, steps=self.horizon, device=x_flat.device)  
+        basis = torch.stack([t**i for i in range(self.degree)], dim=1)  
+        
+        comp = torch.matmul(theta, basis.T)
+        return comp  
+
+class SeasonalityBlock(nn.Module):
+    """
+    Predict harmonic coefficients. Forecast = harmonic_basis @ theta
+    """
+    def __init__(self, input_dim, hidden_dim, horizon, n_harmonics=6):
+        super().__init__()
+        self.horizon = horizon
+        self.n_harmonics = n_harmonics
+        self.fc = nn.Sequential(
+            nn.Linear(input_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.ReLU()
+        )
+       
+        self.theta = nn.Linear(hidden_dim, 2 * n_harmonics)
+
+    def forward(self, x_flat):
+        h = self.fc(x_flat)
+        theta = self.theta(h)  
+        
+        t = torch.linspace(0, 1, steps=self.horizon, device=x_flat.device).unsqueeze(0)  
+        basis_parts = []
+        for k in range(1, self.n_harmonics + 1):
+            basis_parts.append(torch.sin(2 * math.pi * k * t))  
+            basis_parts.append(torch.cos(2 * math.pi * k * t))
+        
+        basis = torch.cat(basis_parts, dim=0)  
+       
+        comp = torch.matmul(theta, basis)
+        return comp  
+
+class SmallNBeats(nn.Module):
+    """
+    Minimal interpretable N-BEATS variant for multivariate series.
+    It processes flattened lookback for each target dimension separately and sums components.
+    For simplicity we model each target independently (shared architecture).
+    """
+    def __init__(self, lookback, num_targets, hidden_dim=128, degree=3, n_harmonics=6):
+        super().__init__()
+        self.lookback = lookback
+        self.num_targets = num_targets
+        self.hidden_dim = hidden_dim
+        self.degree = degree
+        self.n_harmonics = n_harmonics
+       
+        enc_input = lookback * (num_targets + 1)  
+        self.encoder = nn.Sequential(
+            nn.Linear(enc_input, hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.ReLU(),
+        )
+       
+        self.trend_block = TrendBlock(hidden_dim, hidden_dim, horizon=HORIZON, degree=degree)
+        self.season_block = SeasonalityBlock(hidden_dim, hidden_dim, horizon=HORIZON, n_harmonics=n_harmonics)
+        
+        self.final = nn.Linear(HORIZON, HORIZON * num_targets)  
+
+    def forward(self, x: torch.Tensor, exog: torch.Tensor):
+       
+        B = x.size(0)
+        
+        x_flat = torch.cat([x.reshape(B, -1), exog.reshape(B, -1)], dim=1)  
+        h = self.encoder(x_flat)  
+        trend_comp = self.trend_block(h)      
+        season_comp = self.season_block(h)     
+        combined = trend_comp + season_comp   
+       
+        out = self.final(combined)  
+        out = out.view(B, HORIZON, self.num_targets)  
+        
+        return out, trend_comp.unsqueeze(-1).repeat(1,1,self.num_targets), season_comp.unsqueeze(-1).repeat(1,1,self.num_targets)
+
+
+def train_model(model, train_loader, val_loader, epochs, lr, patience, device):
+    model = model.to(device)
+    opt = torch.optim.Adam(model.parameters(), lr=lr)
+    loss_fn = nn.MSELoss()
+    best_val = float('inf')
+    best_model = None
+    epochs_no_improve = 0
+
+    for epoch in range(epochs):
+       
+        model.train()
+        train_losses = []
+        for x, x_exog, y, y_exog in train_loader:
+            x = x.to(device); x_exog = x_exog.to(device)
+            y = y.to(device)
+            opt.zero_grad()
+            preds, _, _ = model(x, x_exog)
+            loss = loss_fn(preds, y)
+            loss.backward()
+            opt.step()
+            train_losses.append(loss.item())
+        
+        model.eval()
+        val_losses = []
+        with torch.no_grad():
+            for x, x_exog, y, y_exog in val_loader:
+                x = x.to(device); x_exog = x_exog.to(device); y = y.to(device)
+                preds, _, _ = model(x, x_exog)
+                val_losses.append(float(loss_fn(preds, y).item()))
+        avg_train = np.mean(train_losses)
+        avg_val = np.mean(val_losses)
+        print(f"Epoch {epoch+1}/{epochs}  TrainLoss={avg_train:.6f}  ValLoss={avg_val:.6f}")
+        
+        if avg_val < best_val - 1e-6:
+            best_val = avg_val
+            best_model = deepcopy(model.state_dict())
+            epochs_no_improve = 0
+            torch.save(best_model, os.path.join(OUTPUT_DIR, "best_nbeats.pth"))
+        else:
+            epochs_no_improve += 1
+            if epochs_no_improve >= patience:
+                print("Early stopping triggered.")
+                break
+   
+    if best_model is not None:
+        model.load_state_dict(best_model)
+    return model
+
+
+def compute_metrics_per_horizon(y_true: np.ndarray, y_pred: np.ndarray):
+    
+    N, H, D = y_true.shape
+    rows = []
+    for d in range(D):
+        for h in range(H):
+            yt = y_true[:, h, d]
+            yp = y_pred[:, h, d]
+            rmse = math.sqrt(mean_squared_error(yt, yp))
+            mae = mean_absolute_error(yt, yp)
+            
+            denom = np.where(np.abs(yt) < 1e-6, 1e-6, np.abs(yt))
+            mape = np.mean(np.abs((yt - yp) / denom)) * 100.0
+            rows.append({"target": d, "horizon": h+1, "rmse": rmse, "mae": mae, "mape": mape})
+    return pd.DataFrame(rows)
+
+def evaluate_model_on_loader(model, loader, device):
+    model.eval()
+    preds_list, trues_list = [], []
+    comps_trend, comps_season = [], []
+    with torch.no_grad():
+        for x, x_exog, y, y_exog in loader:
+            x = x.to(device); x_exog = x_exog.to(device)
+            y = y.to(device)
+            preds, trend_c, season_c = model(x, x_exog)
+            preds_list.append(preds.cpu().numpy())
+            trues_list.append(y.cpu().numpy())
+            comps_trend.append(trend_c.cpu().numpy())
+            comps_season.append(season_c.cpu().numpy())
+    preds = np.concatenate(preds_list, axis=0)   
+    trues = np.concatenate(trues_list, axis=0)
+    trend_comp = np.concatenate(comps_trend, axis=0)
+    season_comp = np.concatenate(comps_season, axis=0)
+    return trues, preds, trend_comp, season_comp
+
+
+def sarimax_forecast_per_target(series: np.ndarray, exog: np.ndarray, lookback: int, horizon: int, split_idx: int):
+    """
+    series: (T, D), exog: (T, E)
+    We'll perform rolling forecasts on test windows and collect predictions.
+    split_idx: the index in terms of dataset windows where test starts (matching dataset indices division)
+    For simplicity, we create predictions for each test window by fitting SARIMAX on the corresponding train time.
+    This is slow but acceptable for a small demo.
+    """
+    T, D = series.shape
+    
+    windows = []
+    indices = list(range(0, T - lookback - horizon + 1))
+    train_n = int(len(indices) * 0.7)
+    val_n = int(len(indices) * 0.85)
+    test_indices = indices[val_n:]
+    preds_all = []
+    trues_all = []
+    
+    for idx in test_indices:
+        history_end = idx + lookback  
+        history_slice = slice(0, history_end)
+        
+        horizon_preds = []
+        for d in range(D):
+            y_hist = series[history_slice, d]
+            exog_hist = (exog[history_slice, :]).reshape(-1) if exog is not None else None
+            try:
+                
+                mod = sm.tsa.SARIMAX(y_hist, exog=exog_hist, order=(1,0,1), seasonal_order=(0,0,0,0), enforce_stationarity=False, enforce_invertibility=False)
+                res = mod.fit(disp=False, maxiter=50)
+                exog_fore = (exog[idx+lookback: idx+lookback+horizon, :].reshape(horizon) if exog is not None else None)
+                f = res.get_forecast(steps=horizon, exog=exog_fore)
+                yhat = f.predicted_mean
+                
+                yhat = np.asarray(yhat).reshape(horizon)
+            except Exception as e:
+                
+                last = float(y_hist[-1])
+                yhat = np.full(horizon, last)
+            horizon_preds.append(yhat.reshape(horizon, 1))
+        horizon_preds = np.concatenate(horizon_preds, axis=1)  
+        preds_all.append(horizon_preds)
+        trues_all.append(series[idx+lookback:idx+lookback+horizon, :])
+    preds_all = np.stack(preds_all, axis=0)  
+    trues_all = np.stack(trues_all, axis=0)
+    return trues_all, preds_all
+
+
+def plot_sample_forecasts(series_full, exog_full, model, lookback, horizon, device, num_samples=3):
+    
+    model.eval()
+    T = len(series_full)
+    starts = [T - lookback - horizon - i*10 for i in range(num_samples)]
+    for i, s in enumerate(starts):
+        x = torch.tensor(series_full[s:s+lookback]).unsqueeze(0).float().to(device)
+        x_exog = torch.tensor(exog_full[s:s+lookback]).unsqueeze(0).float().to(device)
+        with torch.no_grad():
+            pred, trend_c, season_c = model(x, x_exog)
+        pred = pred.cpu().numpy().reshape(horizon, -1)
+        truth = series_full[s+lookback:s+lookback+horizon]
+        
+        fig, axs = plt.subplots(pred.shape[1], 1, figsize=(8, 2.5*pred.shape[1]), sharex=True)
+        if pred.shape[1] == 1:
+            axs = [axs]
+        for d in range(pred.shape[1]):
+           
+            hist = series_full[s:s+lookback, d]
+            axs[d].plot(np.arange(s, s+lookback), hist, label="history")
+            axs[d].plot(np.arange(s+lookback, s+lookback+horizon), truth[:, d], label="truth", marker='o')
+            axs[d].plot(np.arange(s+lookback, s+lookback+horizon), pred[:, d], label="pred", marker='x')
+            axs[d].legend()
+            axs[d].set_title(f"Sample {i+1} - Target {d}")
+        plt.tight_layout()
+        fname = os.path.join(OUTPUT_DIR, f"sample_forecast_{i+1}.png")
+        plt.savefig(fname)
+        plt.close()
+        print("Saved", fname)
+
+
+def main():
+    print("Generating data...")
+    series, exog = generate_multivariate_series(T=1200)  
+    T, D = series.shape
+    print("Series shape:", series.shape, "Exog shape:", exog.shape)
+
+    train_loader, val_loader, test_loader = get_loaders(series, exog, INPUT_SIZE, HORIZON, BATCH_SIZE)
+
+    
+    model = SmallNBeats(lookback=INPUT_SIZE, num_targets=D, hidden_dim=128, degree=3, n_harmonics=6)
+    print("Training model (device:", DEVICE, ") ...")
+    model = train_model(model, train_loader, val_loader, epochs=EPOCHS, lr=LR, patience=PATIENCE, device=DEVICE)
+
+   
+    print("Evaluating on test set (N-BEATS)...")
+    trues, preds, trend_comp, season_comp = evaluate_model_on_loader(model, test_loader, DEVICE)
+    metrics_df = compute_metrics_per_horizon(trues, preds)
+    metrics_df.to_csv(os.path.join(OUTPUT_DIR, "nbeats_metrics_per_horizon.csv"), index=False)
+    print("Saved metrics to", os.path.join(OUTPUT_DIR, "nbeats_metrics_per_horizon.csv"))
+    
+    summary = metrics_df.groupby("target").agg({"rmse":"mean", "mae":"mean", "mape":"mean"}).reset_index()
+    summary.to_csv(os.path.join(OUTPUT_DIR, "nbeats_metrics_summary.csv"), index=False)
+    print("Saved summary to", os.path.join(OUTPUT_DIR, "nbeats_metrics_summary.csv"))
+    print(summary)
+
+    plot_sample_forecasts(series, exog, model, INPUT_SIZE, HORIZON, DEVICE, num_samples=3)
+
+   
+    print("Running SARIMAX baseline (per-target) -- this may take a little while...")
+    saru_trues, saru_preds = sarimax_forecast_per_target(series, exog, INPUT_SIZE, HORIZON, split_idx=None)
+    sar_metrics = compute_metrics_per_horizon(saru_trues, saru_preds)
+    sar_metrics.to_csv(os.path.join(OUTPUT_DIR, "sarimax_metrics_per_horizon.csv"), index=False)
+    print("Saved SARIMAX metrics to", os.path.join(OUTPUT_DIR, "sarimax_metrics_per_horizon.csv"))
+    sar_summary = sar_metrics.groupby("target").agg({"rmse":"mean", "mae":"mean", "mape":"mean"}).reset_index()
+    sar_summary.to_csv(os.path.join(OUTPUT_DIR, "sarimax_metrics_summary.csv"), index=False)
+    print(sar_summary)
+
+   
+    cmp_rows = []
+    for d in range(D):
+        n_rmse = summary.loc[summary.target==d, "rmse"].values[0]
+        s_rmse = sar_summary.loc[sar_summary.target==d, "rmse"].values[0]
+        cmp_rows.append({"target": d, "nbeats_rmse": float(n_rmse), "sarimax_rmse": float(s_rmse)})
+    cmp_df = pd.DataFrame(cmp_rows)
+    cmp_df.to_csv(os.path.join(OUTPUT_DIR, "model_comparison_rmse.csv"), index=False)
+    print("Saved model comparison to", os.path.join(OUTPUT_DIR, "model_comparison_rmse.csv"))
+    print(cmp_df)
+
+    print("Done. Outputs in", OUTPUT_DIR)
+
+if __name__ == "__main__":
+    main()
